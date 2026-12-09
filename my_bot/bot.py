@@ -38,7 +38,8 @@ HARD_FRACTION = 0.52         # abort the search once this much time has passed
 SOFT_FRACTION = 0.28         # do not start a new iteration after this much time
 TIME_CHECK_MASK = 31         # look at the clock every 32 nodes
 
-TT_MAX_ENTRIES = 400_000     # transposition table cap (~150 bytes per entry)
+TT_MAX_ENTRIES = 400_000     # transposition table cap (~220 bytes per entry)
+EVAL_CACHE_MAX = 200_000     # cached static evaluations (~100 bytes per entry)
 
 # Search features that are switched on only after they win a test match.
 USE_PVS = False              # principal variation search (null-window re-search)
@@ -48,6 +49,10 @@ USE_CHECK_EXT = True         # extend the search by one ply when in check
 USE_ASPIRATION = False       # aspiration windows around the previous score
 ASPIRATION_WINDOW = 40
 USE_SEE = True               # static exchange evaluation for captures
+USE_RFP = False              # reverse futility pruning (static eval far above beta)
+RFP_MARGIN = 120             # ... per ply of remaining depth
+USE_FUTILITY = False         # skip quiet moves near the leaves that can't reach alpha
+FUTILITY_MARGIN = (0, 150, 300)   # by remaining depth
 
 _now = time.perf_counter
 
@@ -440,6 +445,7 @@ class Searcher:
 
     def __init__(self):
         self.tt = {}                       # hash(position) -> (depth, flag, score, move code)
+        self.eval_cache = {}               # hash(position) -> evaluate(board)
         self.history = [0] * 8192          # [side * 4096 + from * 64 + to] -> score
         self.killers = [[None, None] for _ in range(MAX_PLY + 2)]
         self.repetitions = {}              # position hash -> times on the current game path
@@ -477,6 +483,17 @@ class Searcher:
         if board.ply() >= GAME_PLY_LIMIT:
             return True
         return popcount(board.occupied) <= 5 and board.is_insufficient_material()
+
+    def evaluate(self, board, key):
+        """evaluate(board), remembered by position: captures reached in different
+        orders often lead to the same position."""
+        score = self.eval_cache.get(key)
+        if score is None:
+            score = evaluate(board)
+            if len(self.eval_cache) >= EVAL_CACHE_MAX:
+                self.eval_cache.clear()
+            self.eval_cache[key] = score
+        return score
 
     # ----- move ordering -------------------------------------------------
     def order_moves(self, board, moves, tt_move, ply):
@@ -564,11 +581,20 @@ class Searcher:
                 if e_flag == EXACT or (e_flag == LOWER and s >= beta) or (e_flag == UPPER and s <= alpha):
                     return s
 
+        # Pruning that is only safe away from the principal variation (null-window
+        # nodes, which PVS creates) and when not in check. All of it is based on the
+        # static evaluation of this position.
+        static_eval = None
+        if ply and not pv_node and not in_check and (USE_RFP or USE_NULL_MOVE or USE_FUTILITY):
+            static_eval = self.evaluate(board, key)
+            # Reverse futility: far above beta near the leaves -> assume a cutoff.
+            if USE_RFP and depth <= 3 and -MATE_BOUND < beta < MATE_BOUND and static_eval - RFP_MARGIN * depth >= beta:
+                return static_eval
+
         # Null-move pruning: if passing still fails high, a real move will too.
-        if (USE_NULL_MOVE and allow_null and self.null_ok and not pv_node and not in_check
-                and depth >= 3 and ply
-                and (board.knights | board.bishops | board.rooks | board.queens) & board.occupied_co[board.turn]
-                and evaluate(board) >= beta):
+        if (USE_NULL_MOVE and allow_null and self.null_ok and static_eval is not None
+                and depth >= 3 and static_eval >= beta
+                and (board.knights | board.bishops | board.rooks | board.queens) & board.occupied_co[board.turn]):
             reduction = 2 + depth // 4
             board.push(chess.Move.null())
             score = -self.negamax(board, depth - 1 - reduction, -beta, -beta + 1, ply + 1, False)
@@ -581,11 +607,21 @@ class Searcher:
             s = self.terminal_score(board, ply)
             return self.draw_score(board) if s is None else s
 
+        # Futility pruning: near the leaves, quiet moves can't lift a position that is
+        # far below alpha; only captures, promotions and checks are searched.
+        futile = (USE_FUTILITY and static_eval is not None and depth <= 2
+                  and -MATE_BOUND < alpha < MATE_BOUND and static_eval + FUTILITY_MARGIN[depth] <= alpha)
+
         alpha_orig = alpha
         best_score, best_move = -INF, None
         self.repetitions[key] = self.repetitions.get(key, 0) + 1
         for i, (move, quiet) in enumerate(self.order_moves(board, moves, tt_move, ply)):
             board.push(move)
+            if futile and quiet and i and not board.is_check():
+                board.pop()
+                if static_eval > best_score:                 # a pruned move counts as "about eval"
+                    best_score = static_eval
+                continue
             if i == 0:
                 score = -self.negamax(board, depth - 1, -beta, -alpha, ply + 1)
             else:
@@ -629,8 +665,9 @@ class Searcher:
             raise SearchTimeout
         if board.is_variant_end():
             return self.terminal_score(board, ply)
+        key = hash(board._transposition_key())
         if ply >= MAX_PLY:
-            return evaluate(board)
+            return self.evaluate(board, key)
 
         if board.is_check():
             moves = list(board.generate_legal_moves())
@@ -638,11 +675,11 @@ class Searcher:
                 s = self.terminal_score(board, ply)
                 return self.draw_score(board) if s is None else s
             if qdepth >= 6:                              # keep check sequences finite
-                return evaluate(board)
+                return self.evaluate(board, key)
             best = -INF
             stand_pat = None
         else:
-            stand_pat = evaluate(board)
+            stand_pat = self.evaluate(board, key)
             if stand_pat >= beta:
                 return stand_pat
             if stand_pat + 1100 < alpha:                 # even winning a queen won't help
