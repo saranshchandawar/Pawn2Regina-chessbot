@@ -533,6 +533,21 @@ class Searcher:
         scored.sort(reverse=True)
         return [(m, q) for _, _, m, q in scored]
 
+    def moves_in_order(self, board, tt_move, ply):
+        """Yield (move, is_quiet) best-first. The TT move is tried before the other
+        moves are even generated: it often causes a cutoff on its own, which saves
+        generating and sorting all the rest."""
+        tried = None
+        if tt_move:
+            promotion, drop = (tt_move >> 12) & 7, (tt_move >> 15) & 7
+            move = chess.Move(tt_move & 63, (tt_move >> 6) & 63, promotion or None, drop or None)
+            if board.is_legal(move):                    # (a hash collision could give any move)
+                tried = move
+                yield move, not promotion and not board.is_capture(move)
+        for move, quiet in self.order_moves(board, list(board.generate_legal_moves()), 0, ply):
+            if tried is None or move != tried:
+                yield move, quiet
+
     def update_quiet_cutoff(self, board, move, depth, ply):
         """A quiet move caused a beta cutoff: remember it as a killer and in history."""
         killers = self.killers[ply]
@@ -602,11 +617,6 @@ class Searcher:
             if score >= beta:
                 return beta if score > MATE_BOUND else score
 
-        moves = list(board.generate_legal_moves())
-        if not moves:                                    # checkmate or stalemate (or a variant rule)
-            s = self.terminal_score(board, ply)
-            return self.draw_score(board) if s is None else s
-
         # Futility pruning: near the leaves, quiet moves can't lift a position that is
         # far below alpha; only captures, promotions and checks are searched.
         futile = (USE_FUTILITY and static_eval is not None and depth <= 2
@@ -615,7 +625,8 @@ class Searcher:
         alpha_orig = alpha
         best_score, best_move = -INF, None
         self.repetitions[key] = self.repetitions.get(key, 0) + 1
-        for i, (move, quiet) in enumerate(self.order_moves(board, moves, tt_move, ply)):
+        i = -1
+        for i, (move, quiet) in enumerate(self.moves_in_order(board, tt_move, ply)):
             board.push(move)
             if futile and quiet and i and not board.is_check():
                 board.pop()
@@ -649,6 +660,9 @@ class Searcher:
                             self.update_quiet_cutoff(board, move, depth, ply)
                         break
         self.repetitions[key] -= 1
+        if i < 0:                                        # no legal move: checkmate or stalemate
+            s = self.terminal_score(board, ply)
+            return self.draw_score(board) if s is None else s
 
         flag = UPPER if best_score <= alpha_orig else (LOWER if best_score >= beta else EXACT)
         tt = self.tt
