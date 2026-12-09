@@ -42,6 +42,41 @@ psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(PMC), win
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 
 
+class PROCESSENTRY32(ctypes.Structure):
+    _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_char * 260)]
+
+
+kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+kernel32.Process32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32)]
+kernel32.Process32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32)]
+
+
+def descendants(pid):
+    """pid plus all its child processes (a venv's python.exe is a launcher that starts
+    the real interpreter as a child, so the bot's memory lives in the child)."""
+    snap = kernel32.CreateToolhelp32Snapshot(0x2, 0)
+    parent_of = {}
+    try:
+        e = PROCESSENTRY32()
+        e.dwSize = ctypes.sizeof(e)
+        ok = kernel32.Process32First(snap, ctypes.byref(e))
+        while ok:
+            parent_of[e.th32ProcessID] = e.th32ParentProcessID
+            ok = kernel32.Process32Next(snap, ctypes.byref(e))
+    finally:
+        kernel32.CloseHandle(snap)
+    family = {pid}
+    grew = True
+    while grew:
+        new = {p for p, par in parent_of.items() if par in family} - family
+        family |= new
+        grew = bool(new)
+    return family
+
+
 def peak_mb(pid):
     h = kernel32.OpenProcess(0x0400 | 0x0010, False, pid)
     if not h:
@@ -68,9 +103,14 @@ def main():
         other = BotProcess(opp, name="opp", stderr=subprocess.DEVNULL)
         peak = [0.0, 0.0]
 
+        family = []
+
         def on_move(board, move, secs):
-            ws, priv = peak_mb(me.proc.pid)
-            peak[0], peak[1] = max(peak[0], ws), max(peak[1], priv)
+            if not family:
+                family.extend(descendants(me.proc.pid))
+            for p in family:                         # the largest process is the real interpreter
+                ws, priv = peak_mb(p)
+                peak[0], peak[1] = max(peak[0], ws), max(peak[1], priv)
 
         r = play_game(me, other, pid, args.time, on_move=on_move)
         print(f"position {pid}: {r.result} {r.reason}, {r.plies} plies: peak working set {peak[0]:.0f} MB, "
