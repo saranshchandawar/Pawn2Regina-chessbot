@@ -44,9 +44,10 @@ TT_MAX_ENTRIES = 400_000     # transposition table cap (~150 bytes per entry)
 USE_PVS = False              # principal variation search (null-window re-search)
 USE_NULL_MOVE = False        # null-move pruning
 USE_LMR = False              # late move reductions
-USE_CHECK_EXT = False        # extend the search by one ply when in check
+USE_CHECK_EXT = True         # extend the search by one ply when in check
 USE_ASPIRATION = False       # aspiration windows around the previous score
 ASPIRATION_WINDOW = 40
+USE_SEE = True               # static exchange evaluation for captures
 
 _now = time.perf_counter
 
@@ -67,6 +68,7 @@ MG_VALUE = (0, 90, 320, 330, 480, 960, 0)        # middlegame material
 EG_VALUE = (0, 120, 300, 320, 520, 940, 0)       # endgame material
 SIMPLE_VALUE = (0, 100, 320, 330, 500, 950, 0)   # for material balance / delta pruning
 ORDER_VALUE = (0, 1, 3, 3, 5, 9, 10)             # for MVV-LVA move ordering
+SEE_VALUE = (0, 100, 320, 330, 500, 950, 20000)  # for static exchange evaluation
 
 # Piece-square tables are generated from a few small formulas instead of being
 # typed in: they reward centralisation, pawn advances and a sheltered king in
@@ -156,16 +158,22 @@ def build_masks():
 
 ADJACENT_FILES, PASSED_MASK, FRONT_FILE, SHIELD_MASK, KING_ZONE, KING_FILES = build_masks()
 
-# Evaluation weights (centipawns).
-ISOLATED = (10, 15)                  # (middlegame, endgame) penalty
-DOUBLED = (12, 20)
-PASSED_MG = (0, 5, 10, 15, 30, 50, 80, 0)       # by relative rank
+# Evaluation weights (centipawns). _MG = middlegame, _EG = endgame.
+ISOLATED_MG, ISOLATED_EG = 10, 15            # penalty per isolated pawn
+DOUBLED_MG, DOUBLED_EG = 12, 20              # penalty per pawn with a friendly pawn ahead
+PASSED_MG = (0, 5, 10, 15, 30, 50, 80, 0)    # passed pawn bonus by relative rank
 PASSED_EG = (0, 10, 20, 35, 60, 100, 150, 0)
-BISHOP_PAIR = (30, 50)
-ROOK_OPEN_FILE = (25, 10)
-ROOK_SEMI_OPEN = (12, 5)
-MOBILITY = {KNIGHT: (4, 4, 4), BISHOP: (5, 5, 6), ROOK: (2, 4, 6), QUEEN: (1, 2, 12)}  # mg, eg, typical count
-ATTACK_WEIGHT = {KNIGHT: 2, BISHOP: 2, ROOK: 3, QUEEN: 5}
+BISHOP_PAIR_MG, BISHOP_PAIR_EG = 30, 50
+ROOK_OPEN_MG, ROOK_OPEN_EG = 25, 10          # rook on a file without pawns
+ROOK_SEMI_OPEN_MG, ROOK_SEMI_OPEN_EG = 12, 5  # rook on a file without our pawns
+# Mobility: bonus per attacked square not occupied by our own pieces, relative to a
+# typical count (so an average piece gets ~0).
+KNIGHT_MOB_MG, KNIGHT_MOB_EG, KNIGHT_MOB_BASE = 4, 4, 4
+BISHOP_MOB_MG, BISHOP_MOB_EG, BISHOP_MOB_BASE = 5, 5, 6
+ROOK_MOB_MG, ROOK_MOB_EG, ROOK_MOB_BASE = 2, 4, 6
+QUEEN_MOB_MG, QUEEN_MOB_EG, QUEEN_MOB_BASE = 1, 2, 12
+# King attack: units per piece attacking the enemy king zone, turned into a penalty.
+KNIGHT_ATTACK, BISHOP_ATTACK, ROOK_ATTACK, QUEEN_ATTACK = 2, 2, 3, 5
 KING_DANGER = (0, 0, 4, 10, 18, 28, 40, 54, 70, 88, 108, 130, 150, 170, 190, 210)
 SHIELD_PAWN = 12                     # per pawn in front of the king (middlegame)
 KING_OPEN_FILE = 12                  # per file next to the king without our pawn
@@ -175,7 +183,7 @@ MOPUP_CLOSE = 6                      # endgame: bring our king closer
 
 FILE_ATT, RANK_ATT, DIAG_ATT = chess.BB_FILE_ATTACKS, chess.BB_RANK_ATTACKS, chess.BB_DIAG_ATTACKS
 FILE_MSK, RANK_MSK, DIAG_MSK = chess.BB_FILE_MASKS, chess.BB_RANK_MASKS, chess.BB_DIAG_MASKS
-KNIGHT_ATT = chess.BB_KNIGHT_ATTACKS
+KNIGHT_ATT, BB_FILES = chess.BB_KNIGHT_ATTACKS, chess.BB_FILES
 
 
 # ===========================================================================
@@ -183,22 +191,32 @@ KNIGHT_ATT = chess.BB_KNIGHT_ATTACKS
 # ===========================================================================
 
 def evaluate(board):
-    """Static score in centipawns from the point of view of the side to move."""
+    """Static score in centipawns from the point of view of the side to move.
+
+    Everything is summed as "white minus black". This is the hottest function of the
+    bot (it runs at almost every node), so each piece type has its own small loop and
+    bit counts are inlined."""
     occupied = board.occupied
     pawns, knights, bishops = board.pawns, board.knights, board.bishops
     rooks, queens = board.rooks, board.queens
     kings = (board.king(BLACK), board.king(WHITE))      # indexed by color (BLACK=0, WHITE=1)
-    mg = eg = 0                                         # white minus black
-    attack_units = [0, 0]                               # pressure on the enemy king
+    mg = eg = 0
+    mat = [0, 0]                                        # simple material per colour
+    attack_units = [0, 0]                               # pressure each colour puts on the enemy king
 
     for color in (WHITE, BLACK):
         own = board.occupied_co[color]
         not_own = ~own
         my_pawns = pawns & own
-        their_pawns = pawns & board.occupied_co[not color]
+        their_pawns = pawns & ~own
+        my_knights, my_bishops = knights & own, bishops & own
+        my_rooks, my_queens = rooks & own, queens & own
+        n_bishops = my_bishops.bit_count()
+        mat[color] = (100 * my_pawns.bit_count() + 320 * my_knights.bit_count() + 330 * n_bishops
+                      + 500 * my_rooks.bit_count() + 950 * my_queens.bit_count())
         pst_mg, pst_eg = PST_MG[color], PST_EG[color]
         enemy_king = kings[not color]
-        enemy_zone = KING_ZONE[enemy_king] if enemy_king is not None else 0
+        zone = KING_ZONE[enemy_king] if enemy_king is not None else 0
         smg = seg = 0                                   # extras, from this colour's view
         units = 0
 
@@ -212,53 +230,90 @@ def evaluate(board):
             mg += tmg[sq]
             eg += teg[sq]
             if not my_pawns & ADJACENT_FILES[sq & 7]:
-                smg -= ISOLATED[0]
-                seg -= ISOLATED[1]
+                smg -= ISOLATED_MG
+                seg -= ISOLATED_EG
             if my_pawns & front_file[sq]:
-                smg -= DOUBLED[0]
-                seg -= DOUBLED[1]
+                smg -= DOUBLED_MG
+                seg -= DOUBLED_EG
             elif not their_pawns & passed_mask[sq]:
                 rank = (sq >> 3) if color else 7 - (sq >> 3)
                 smg += PASSED_MG[rank]
                 seg += PASSED_EG[rank]
 
-        # Knights, bishops, rooks, queens: table, mobility, attacks on the king zone.
-        for pt, bb in ((KNIGHT, knights & own), (BISHOP, bishops & own),
-                       (ROOK, rooks & own), (QUEEN, queens & own)):
-            if not bb:
-                continue
-            tmg, teg = pst_mg[pt], pst_eg[pt]
-            mob_mg, mob_eg, mob_base = MOBILITY[pt]
-            weight = ATTACK_WEIGHT[pt]
+        # Knights: table, mobility, attacks on the enemy king zone.
+        bb = my_knights
+        if bb:
+            tmg, teg = pst_mg[KNIGHT], pst_eg[KNIGHT]
             while bb:
                 sq = (bb & -bb).bit_length() - 1
                 bb &= bb - 1
                 mg += tmg[sq]
                 eg += teg[sq]
-                if pt == KNIGHT:
-                    att = KNIGHT_ATT[sq]
-                elif pt == BISHOP:
-                    att = DIAG_ATT[sq][DIAG_MSK[sq] & occupied]
-                elif pt == ROOK:
-                    att = RANK_ATT[sq][RANK_MSK[sq] & occupied] | FILE_ATT[sq][FILE_MSK[sq] & occupied]
-                    file_bb = chess.BB_FILES[sq & 7]
-                    if not pawns & file_bb:
-                        smg += ROOK_OPEN_FILE[0]
-                        seg += ROOK_OPEN_FILE[1]
-                    elif not my_pawns & file_bb:
-                        smg += ROOK_SEMI_OPEN[0]
-                        seg += ROOK_SEMI_OPEN[1]
-                else:
-                    att = (DIAG_ATT[sq][DIAG_MSK[sq] & occupied] | RANK_ATT[sq][RANK_MSK[sq] & occupied]
-                           | FILE_ATT[sq][FILE_MSK[sq] & occupied])
-                mob = popcount(att & not_own) - mob_base
-                smg += mob_mg * mob
-                seg += mob_eg * mob
-                if att & enemy_zone:
-                    units += weight
-        if popcount(bishops & own) >= 2:
-            smg += BISHOP_PAIR[0]
-            seg += BISHOP_PAIR[1]
+                att = KNIGHT_ATT[sq]
+                mob = (att & not_own).bit_count() - KNIGHT_MOB_BASE
+                smg += KNIGHT_MOB_MG * mob
+                seg += KNIGHT_MOB_EG * mob
+                if att & zone:
+                    units += KNIGHT_ATTACK
+
+        # Bishops.
+        bb = my_bishops
+        if bb:
+            tmg, teg = pst_mg[BISHOP], pst_eg[BISHOP]
+            while bb:
+                sq = (bb & -bb).bit_length() - 1
+                bb &= bb - 1
+                mg += tmg[sq]
+                eg += teg[sq]
+                att = DIAG_ATT[sq][DIAG_MSK[sq] & occupied]
+                mob = (att & not_own).bit_count() - BISHOP_MOB_BASE
+                smg += BISHOP_MOB_MG * mob
+                seg += BISHOP_MOB_EG * mob
+                if att & zone:
+                    units += BISHOP_ATTACK
+            if n_bishops >= 2:
+                smg += BISHOP_PAIR_MG
+                seg += BISHOP_PAIR_EG
+
+        # Rooks: also reward open and half-open files.
+        bb = my_rooks
+        if bb:
+            tmg, teg = pst_mg[ROOK], pst_eg[ROOK]
+            while bb:
+                sq = (bb & -bb).bit_length() - 1
+                bb &= bb - 1
+                mg += tmg[sq]
+                eg += teg[sq]
+                att = RANK_ATT[sq][RANK_MSK[sq] & occupied] | FILE_ATT[sq][FILE_MSK[sq] & occupied]
+                mob = (att & not_own).bit_count() - ROOK_MOB_BASE
+                smg += ROOK_MOB_MG * mob
+                seg += ROOK_MOB_EG * mob
+                if att & zone:
+                    units += ROOK_ATTACK
+                file_bb = BB_FILES[sq & 7]
+                if not pawns & file_bb:
+                    smg += ROOK_OPEN_MG
+                    seg += ROOK_OPEN_EG
+                elif not my_pawns & file_bb:
+                    smg += ROOK_SEMI_OPEN_MG
+                    seg += ROOK_SEMI_OPEN_EG
+
+        # Queens.
+        bb = my_queens
+        if bb:
+            tmg, teg = pst_mg[QUEEN], pst_eg[QUEEN]
+            while bb:
+                sq = (bb & -bb).bit_length() - 1
+                bb &= bb - 1
+                mg += tmg[sq]
+                eg += teg[sq]
+                att = (DIAG_ATT[sq][DIAG_MSK[sq] & occupied] | RANK_ATT[sq][RANK_MSK[sq] & occupied]
+                       | FILE_ATT[sq][FILE_MSK[sq] & occupied])
+                mob = (att & not_own).bit_count() - QUEEN_MOB_BASE
+                smg += QUEEN_MOB_MG * mob
+                seg += QUEEN_MOB_EG * mob
+                if att & zone:
+                    units += QUEEN_ATTACK
 
         # King: table, pawn shield and open files nearby (middlegame only).
         k = kings[color]
@@ -267,7 +322,7 @@ def evaluate(board):
             eg += pst_eg[KING][k]
             rank = (k >> 3) if color else 7 - (k >> 3)
             if rank <= 1:
-                smg += SHIELD_PAWN * min(3, popcount(my_pawns & SHIELD_MASK[color][k]))
+                smg += SHIELD_PAWN * min(3, (my_pawns & SHIELD_MASK[color][k]).bit_count())
             for file_bb in KING_FILES[k]:
                 if not my_pawns & file_bb:
                     smg -= KING_OPEN_FILE
@@ -284,15 +339,15 @@ def evaluate(board):
     mg += KING_DANGER[min(attack_units[WHITE], 15)] - KING_DANGER[min(attack_units[BLACK], 15)]
 
     # Blend middlegame and endgame scores by the amount of material left.
-    phase = min(24, popcount(knights | bishops) + 2 * popcount(rooks) + 4 * popcount(queens))
+    phase = (knights | bishops).bit_count() + 2 * rooks.bit_count() + 4 * queens.bit_count()
+    if phase > 24:
+        phase = 24
     score = (mg * phase + eg * (24 - phase)) // 24
 
     # Endgame technique: the side that is clearly ahead drives the enemy king to the
     # edge and brings its own king closer (needed to actually deliver mate).
-    white_mat = material(board, WHITE)
-    black_mat = material(board, BLACK)
-    diff = white_mat - black_mat
-    if phase <= 12 and abs(diff) >= 300 and kings[0] is not None and kings[1] is not None:
+    diff = mat[WHITE] - mat[BLACK]
+    if phase <= 12 and (diff >= 300 or diff <= -300) and kings[0] is not None and kings[1] is not None:
         strong = diff > 0
         weak_king, strong_king = kings[not strong], kings[strong]
         bonus = (MOPUP_EDGE * (6 - CENTRALITY[weak_king])
@@ -306,11 +361,43 @@ def evaluate(board):
     return score if board.turn else -score
 
 
-def material(board, color):
-    own = board.occupied_co[color]
-    return (100 * popcount(board.pawns & own) + 320 * popcount(board.knights & own)
-            + 330 * popcount(board.bishops & own) + 500 * popcount(board.rooks & own)
-            + 950 * popcount(board.queens & own))
+def see(board, move):
+    """Static exchange evaluation: material won (centipawns) by `move` if both sides
+    keep recapturing on its target square with their least valuable piece, each side
+    free to stop when continuing would lose. Pieces lined up behind others (x-rays)
+    join in as the square clears. Pins are ignored. Only used to order and prune
+    captures, never to decide legality."""
+    to = move.to_square
+    occupied = board.occupied ^ chess.BB_SQUARES[move.from_square]
+    if board.is_en_passant(move):
+        victim = PAWN
+        occupied ^= chess.BB_SQUARES[to ^ 8]          # the pawn taken en passant
+    else:
+        victim = board.piece_type_at(to) or PAWN
+    moving = board.piece_type_at(move.from_square) or PAWN
+    if move.promotion:
+        moving = move.promotion
+    gains = [SIMPLE_VALUE[victim]]
+    side = not board.turn
+    piece_masks = ((PAWN, board.pawns), (KNIGHT, board.knights), (BISHOP, board.bishops),
+                   (ROOK, board.rooks), (QUEEN, board.queens), (KING, board.kings))
+    while True:
+        attackers = board.attackers_mask(side, to, occupied) & occupied
+        if not attackers:
+            break
+        for pt, mask in piece_masks:                   # least valuable attacker first
+            bb = attackers & mask
+            if bb:
+                break
+        if pt == KING and board.attackers_mask(not side, to, occupied) & occupied & ~chess.BB_SQUARES[to]:
+            break                                      # the king may not capture into an attack
+        gains.append(SEE_VALUE[moving] - gains[-1])     # we take the piece that just captured
+        moving = pt
+        occupied ^= bb & -bb
+        side = not side
+    for i in range(len(gains) - 1, 0, -1):             # each side may stop capturing
+        gains[i - 1] = -max(-gains[i - 1], gains[i])
+    return gains[0]
 
 
 # ===========================================================================
@@ -408,7 +495,10 @@ class Searcher:
             elif is_capture(m):
                 victim = piece_type_at(m.to_square) or PAWN       # en passant: no piece on to_square
                 attacker = piece_type_at(m.from_square) or PAWN
-                s = 1_000_000 + 16 * ORDER_VALUE[victim] - ORDER_VALUE[attacker]
+                if USE_SEE and SIMPLE_VALUE[attacker] > SIMPLE_VALUE[victim] and (gain := see(board, m)) < 0:
+                    s = -500_000 + gain                            # losing capture: after quiet moves
+                else:
+                    s = 1_000_000 + 16 * ORDER_VALUE[victim] - ORDER_VALUE[attacker]
                 if m.promotion:
                     s += 100
             elif m.promotion:
@@ -576,11 +666,13 @@ class Searcher:
                     # Delta pruning: skip captures that can't lift the score to alpha.
                     if stand_pat + SIMPLE_VALUE[victim] + 150 < alpha:
                         continue
-                    # Bad capture: a more valuable piece takes a defended one
-                    # (e.g. QxP with the pawn protected). It almost never helps.
-                    if (SIMPLE_VALUE[attacker] > SIMPLE_VALUE[victim] + 50
-                            and board.is_attacked_by(them, m.to_square)):
-                        continue
+                    # Losing capture (e.g. QxP with the pawn protected): skip it.
+                    if SIMPLE_VALUE[attacker] > SIMPLE_VALUE[victim] + 50:
+                        if USE_SEE:
+                            if see(board, m) < 0:
+                                continue
+                        elif board.is_attacked_by(them, m.to_square):
+                            continue
                 s = 16 * ORDER_VALUE[victim] - ORDER_VALUE[attacker]
             elif m.promotion:
                 s = 150 if m.promotion == QUEEN else -200
