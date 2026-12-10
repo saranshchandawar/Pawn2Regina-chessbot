@@ -143,6 +143,44 @@ def run_edge_tests(mod, chk):
     chk.report(move in b.legal_moves, "time_limit = 0.01", f"{move} in {time.perf_counter() - t0:.3f}s")
 
 
+def run_failure_tests(mod, chk):
+    """Make parts of the bot crash on purpose: get_move must still return a legal
+    move, quickly, and report the error in its info."""
+    print("Failure injection (the safety net must catch these)")
+    fen = "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3"
+
+    def crash_after(n, exc):
+        calls = {"n": 0}
+
+        def bad(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] > n:
+                raise exc
+            return original_eval(*args, **kwargs)
+        return bad
+
+    original_eval, original_prepare = mod.evaluate, mod.Searcher.prepare
+    cases = [("evaluate crashes immediately", "evaluate", crash_after(0, RuntimeError("boom"))),
+             ("evaluate crashes mid-search", "evaluate", crash_after(500, ZeroDivisionError())),
+             ("MemoryError mid-search", "evaluate", crash_after(300, MemoryError())),
+             ("search set-up crashes", "prepare", None)]
+    for label, target, patch in cases:
+        board = chess.Board(fen, chess960=True)
+        try:
+            if target == "evaluate":
+                mod.evaluate = patch
+            else:
+                def broken_prepare(self, b):
+                    raise KeyError("broken")
+                mod.Searcher.prepare = broken_prepare
+            move, dt, err = chk.ask(mod, board.copy(stack=True))
+        finally:
+            mod.evaluate, mod.Searcher.prepare = original_eval, original_prepare
+        ok = isinstance(move, chess.Move) and move in board.legal_moves and err is not None and dt < 0.2
+        chk.report(ok, label, f"{move} in {dt:.3f}s, caught {err}")
+    mod._SEARCHER = mod.Searcher()                    # fresh state for the remaining tests
+
+
 def run_variant_tests(mod, chk, plies):
     print(f"Variants (self-play, up to {plies} plies each)")
     rng = random.Random(1)
@@ -162,6 +200,7 @@ def main():
     chk = Checker(args.time)
     run_position_tests(mod, chk)
     run_edge_tests(mod, chk)
+    run_failure_tests(mod, chk)
     run_variant_tests(mod, chk, args.variant_plies)
     print(f"\n{'ALL PASSED' if not chk.fails else f'{chk.fails} FAILED'}  "
           f"(slowest get_move: {chk.max_time:.3f}s at time_limit {args.time}s)")

@@ -2,9 +2,11 @@
 Chessbot League 2026 bot.
 
 Overview (details in README.md):
-  * Search : iterative deepening negamax with alpha-beta pruning, a transposition
-             table, quiescence search and move ordering (TT move, MVV-LVA captures,
-             promotions, killer moves, history heuristic).
+  * Search : iterative deepening negamax with alpha-beta pruning, principal variation
+             search, null-move pruning, late move reductions, futility pruning, check
+             extensions, a transposition table, quiescence search with static exchange
+             evaluation, and move ordering (TT move, MVV-LVA captures, promotions,
+             killer moves, history heuristic).
   * Eval   : tapered (middlegame/endgame) material + piece-square tables built from
              small formulas, pawn structure, mobility, king safety, endgame king play.
   * Rules  : every rule question (legal moves, check, mate, stalemate, variant wins,
@@ -49,10 +51,7 @@ EVAL_CACHE_MAX = 200_000     # cached static evaluations (~100 bytes per entry)
 # time_limit alone.
 SELECTIVE_MIN_TIME = 0.2     # seconds per move from which selective search is used
 USE_CHECK_EXT = True         # extend the search by one ply when in check
-USE_ASPIRATION = False       # aspiration windows around the previous score
-ASPIRATION_WINDOW = 40
-USE_SEE = True               # static exchange evaluation for captures
-RFP_MARGIN = 120             # ... per ply of remaining depth
+RFP_MARGIN = 120             # reverse futility margin per ply of remaining depth
 FUTILITY_MARGIN = (0, 150, 300)   # by remaining depth
 
 _now = time.perf_counter
@@ -524,7 +523,7 @@ class Searcher:
             elif is_capture(m):
                 victim = piece_type_at(m.to_square) or PAWN       # en passant: no piece on to_square
                 attacker = piece_type_at(m.from_square) or PAWN
-                if USE_SEE and SIMPLE_VALUE[attacker] > SIMPLE_VALUE[victim] and (gain := see(board, m)) < 0:
+                if SIMPLE_VALUE[attacker] > SIMPLE_VALUE[victim] and (gain := see(board, m)) < 0:
                     s = -500_000 + gain                            # losing capture: after quiet moves
                 else:
                     s = 1_000_000 + 16 * ORDER_VALUE[victim] - ORDER_VALUE[attacker]
@@ -719,7 +718,6 @@ class Searcher:
                       if m.promotion == QUEEN]
 
         piece_type_at, is_capture = board.piece_type_at, board.is_capture
-        them = not board.turn
         scored = []
         for i, m in enumerate(moves):
             if is_capture(m):
@@ -730,12 +728,8 @@ class Searcher:
                     if stand_pat + SIMPLE_VALUE[victim] + 150 < alpha:
                         continue
                     # Losing capture (e.g. QxP with the pawn protected): skip it.
-                    if SIMPLE_VALUE[attacker] > SIMPLE_VALUE[victim] + 50:
-                        if USE_SEE:
-                            if see(board, m) < 0:
-                                continue
-                        elif board.is_attacked_by(them, m.to_square):
-                            continue
+                    if SIMPLE_VALUE[attacker] > SIMPLE_VALUE[victim] + 50 and see(board, m) < 0:
+                        continue
                 s = 16 * ORDER_VALUE[victim] - ORDER_VALUE[attacker]
             elif m.promotion:
                 s = 150 if m.promotion == QUEEN else -200
@@ -797,22 +791,7 @@ class Searcher:
         for depth in range(1, max_depth + 1):
             self.iter_best = None
             try:
-                if USE_ASPIRATION and depth >= 4 and abs(score) < MATE_BOUND:
-                    window = ASPIRATION_WINDOW
-                    alpha, beta = score - window, score + window
-                    while True:
-                        s = self.negamax(board, depth, alpha, beta, 0)
-                        if s <= alpha:
-                            alpha = max(s - window, -INF)
-                        elif s >= beta:
-                            beta = min(s + window, INF)
-                        else:
-                            break
-                        window *= 3
-                        if window > 1000:
-                            alpha, beta = -INF, INF
-                else:
-                    s = self.negamax(board, depth, -INF, INF, 0)
+                s = self.negamax(board, depth, -INF, INF, 0)
             except SearchTimeout:
                 while len(board.move_stack) > root_len:    # undo the moves of the aborted line
                     board.pop()
