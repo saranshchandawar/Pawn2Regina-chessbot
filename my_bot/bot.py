@@ -2,13 +2,15 @@
 Chessbot League 2026 bot.
 
 Overview (details in README.md):
-  * Search : iterative deepening negamax with alpha-beta pruning, principal variation
-             search, null-move pruning, late move reductions, futility pruning, check
-             extensions, a transposition table, quiescence search with static exchange
+  * Search : iterative deepening negamax with alpha-beta pruning, aspiration windows,
+             principal variation search, null-move pruning, late move reductions,
+             futility pruning, check extensions, a transposition table (also used by
+             the quiescence search), quiescence search with static exchange
              evaluation, and move ordering (TT move, MVV-LVA captures, promotions,
              killer moves, history heuristic).
   * Eval   : tapered (middlegame/endgame) material + piece-square tables built from
-             small formulas, pawn structure, mobility, king safety, endgame king play.
+             small formulas, pawn structure, mobility, king safety, development,
+             threats (pieces attacked by pawns or hanging), endgame king play.
   * Rules  : every rule question (legal moves, check, mate, stalemate, variant wins,
              insufficient material, 50-move rule) is answered by python-chess, so a
              rule change in core/variants.py flows into the search automatically.
@@ -37,7 +39,7 @@ CONTEMPT = 20                # a draw counts as -20 centipawns for us
 # Time management, as fractions of time_limit (the referee also counts process
 # overhead, and the arena machine may be slower than ours).
 HARD_FRACTION = 0.52         # abort the search once this much time has passed
-SOFT_FRACTION = 0.35         # do not start a new iteration after this much time
+SOFT_FRACTION = 0.45         # do not start a new iteration after this much time
 TIME_CHECK_MASK = 3          # look at the clock every 4 nodes (slow variants: ~0.5 ms per node)
 
 TT_MAX_ENTRIES = 400_000     # transposition table cap (~220 bytes per entry)
@@ -52,6 +54,7 @@ EVAL_CACHE_MAX = 200_000     # cached static evaluations (~100 bytes per entry)
 SELECTIVE_MIN_TIME = 0.2     # seconds per move from which selective search is used
 USE_CHECK_EXT = True         # extend the search by one ply when in check
 RFP_MARGIN = 120             # reverse futility margin per ply of remaining depth
+ASPIRATION_WINDOW = 50       # first window around the previous iteration's score
 FUTILITY_MARGIN = (0, 150, 300)   # by remaining depth
 
 _now = time.perf_counter
@@ -185,6 +188,11 @@ KING_DANGER = (0, 0, 4, 10, 18, 28, 40, 54, 70, 88, 108, 130, 150, 170, 190, 210
 SHIELD_PAWN = 12                     # per pawn in front of the king (middlegame)
 KING_OPEN_FILE = 12                  # per file next to the king without our pawn
 TEMPO = 10                           # bonus for having the move
+UNDEVELOPED_MG = 20                  # per knight/bishop still on its back rank
+EARLY_QUEEN_MG = 20                  # ... extra, per such piece, when our queen has left home
+THREAT_PAWN_MG, THREAT_PAWN_EG = 40, 30   # per enemy piece attacked by one of our pawns
+HANGING_MG, HANGING_EG = 20, 15           # per undefended enemy piece we attack
+NOT_FILE_A, NOT_FILE_H = ~chess.BB_FILE_A & chess.BB_ALL, ~chess.BB_FILE_H & chess.BB_ALL
 MOPUP_EDGE = 10                      # endgame: push the losing king to the edge
 MOPUP_CLOSE = 6                      # endgame: bring our king closer
 
@@ -210,6 +218,8 @@ def evaluate(board):
     mg = eg = 0
     mat = [0, 0]                                        # simple material per colour
     attack_units = [0, 0]                               # pressure each colour puts on the enemy king
+    cover = [0, 0]                                      # all squares each colour attacks
+    pawn_cover = [0, 0]                                 # squares each colour's pawns attack
 
     for color in (WHITE, BLACK):
         own = board.occupied_co[color]
@@ -226,6 +236,7 @@ def evaluate(board):
         zone = KING_ZONE[enemy_king] if enemy_king is not None else 0
         smg = seg = 0                                   # extras, from this colour's view
         units = 0
+        cov = 0                                         # squares this colour's pieces attack
 
         # Pawns: material + table, isolated, doubled, passed.
         tmg, teg = pst_mg[PAWN], pst_eg[PAWN]
@@ -266,6 +277,7 @@ def evaluate(board):
                 mg += tmg[sq]
                 eg += teg[sq]
                 att = KNIGHT_ATT[sq]
+                cov |= att
                 mob = (att & not_own).bit_count() - KNIGHT_MOB_BASE
                 smg += KNIGHT_MOB_MG * mob
                 seg += KNIGHT_MOB_EG * mob
@@ -282,6 +294,7 @@ def evaluate(board):
                 mg += tmg[sq]
                 eg += teg[sq]
                 att = DIAG_ATT[sq][DIAG_MSK[sq] & occupied]
+                cov |= att
                 mob = (att & not_own).bit_count() - BISHOP_MOB_BASE
                 smg += BISHOP_MOB_MG * mob
                 seg += BISHOP_MOB_EG * mob
@@ -301,6 +314,7 @@ def evaluate(board):
                 mg += tmg[sq]
                 eg += teg[sq]
                 att = RANK_ATT[sq][RANK_MSK[sq] & occupied] | FILE_ATT[sq][FILE_MSK[sq] & occupied]
+                cov |= att
                 mob = (att & not_own).bit_count() - ROOK_MOB_BASE
                 smg += ROOK_MOB_MG * mob
                 seg += ROOK_MOB_EG * mob
@@ -325,11 +339,21 @@ def evaluate(board):
                 eg += teg[sq]
                 att = (DIAG_ATT[sq][DIAG_MSK[sq] & occupied] | RANK_ATT[sq][RANK_MSK[sq] & occupied]
                        | FILE_ATT[sq][FILE_MSK[sq] & occupied])
+                cov |= att
                 mob = (att & not_own).bit_count() - QUEEN_MOB_BASE
                 smg += QUEEN_MOB_MG * mob
                 seg += QUEEN_MOB_EG * mob
                 if att & zone:
                     units += QUEEN_ATTACK
+
+        # Development: knights and bishops still on the back rank (true in Chess960
+        # too) and a queen that went out before them.
+        home = chess.BB_RANK_1 if color else chess.BB_RANK_8
+        idle = ((my_knights | my_bishops) & home).bit_count()
+        if idle:
+            smg -= UNDEVELOPED_MG * idle
+            if my_queens & ~home:
+                smg -= EARLY_QUEEN_MG * idle
 
         # King: table, pawn shield and open files nearby (middlegame only).
         k = kings[color]
@@ -344,12 +368,38 @@ def evaluate(board):
                     smg -= KING_OPEN_FILE
 
         attack_units[color] = units
+        # Squares attacked by our pawns (shifted diagonally, without wrapping round the
+        # board edge) and by everything we have, for the threat terms below.
+        if color:
+            pc = ((my_pawns << 7) & NOT_FILE_H) | ((my_pawns << 9) & NOT_FILE_A)
+        else:
+            pc = ((my_pawns >> 7) & NOT_FILE_A) | ((my_pawns >> 9) & NOT_FILE_H)
+        pc &= chess.BB_ALL
+        pawn_cover[color] = pc
+        cover[color] = cov | pc | (chess.BB_KING_ATTACKS[own_king] if own_king is not None else 0)
         if color:
             mg += smg
             eg += seg
         else:
             mg -= smg
             eg -= seg
+
+    # Threats: enemy pieces attacked by our pawns, and enemy pieces we attack that
+    # nothing defends. They matter where the search stops: "stand pat" in the
+    # quiescence search assumes nothing of ours is about to be lost.
+    not_kings = ~board.kings
+    for color in (WHITE, BLACK):
+        them = board.occupied_co[not color] & not_kings
+        n1 = (pawn_cover[color] & them & ~pawns).bit_count()
+        n2 = (cover[color] & them & ~cover[not color]).bit_count()
+        tmg = THREAT_PAWN_MG * n1 + HANGING_MG * n2
+        teg = THREAT_PAWN_EG * n1 + HANGING_EG * n2
+        if color:
+            mg += tmg
+            eg += teg
+        else:
+            mg -= tmg
+            eg -= teg
 
     # King danger grows faster than linearly with the number of attackers.
     mg += KING_DANGER[min(attack_units[WHITE], 15)] - KING_DANGER[min(attack_units[BLACK], 15)]
@@ -693,6 +743,13 @@ class Searcher:
         key = hash(board._transposition_key())
         if ply >= MAX_PLY:
             return self.evaluate(board, key)
+        # The TT answers here too: capture sequences repeat a lot between iterations.
+        alpha_orig = alpha
+        entry = self.tt.get(key)
+        if entry is not None:                            # any stored depth is enough here
+            e_flag, s = entry[1], score_from_tt(entry[2], ply)
+            if e_flag == EXACT or (e_flag == LOWER and s >= beta) or (e_flag == UPPER and s <= alpha):
+                return s
 
         if board.is_check():
             moves = list(board.generate_legal_moves())
@@ -748,6 +805,9 @@ class Searcher:
                     alpha = score
                     if alpha >= beta:
                         break
+        if key not in self.tt and len(self.tt) < TT_MAX_ENTRIES:   # never replace a deeper entry
+            flag = UPPER if best <= alpha_orig else (LOWER if best >= beta else EXACT)
+            self.tt[key] = (0, flag, score_to_tt(best, ply), 0)
         return best
 
     # ----- iterative deepening --------------------------------------------
@@ -791,7 +851,21 @@ class Searcher:
         for depth in range(1, max_depth + 1):
             self.iter_best = None
             try:
-                s = self.negamax(board, depth, -INF, INF, 0)
+                if depth >= 4 and abs(score) < MATE_BOUND:
+                    # Aspiration window: the score rarely changes much between depths, so
+                    # search a narrow window around it first (far more cutoffs); if the
+                    # result falls outside, widen the window and search again.
+                    window = ASPIRATION_WINDOW
+                    while True:
+                        alpha, beta = score - window, score + window
+                        s = self.negamax(board, depth, alpha, beta, 0)
+                        if alpha < s < beta or window > 1000:
+                            break
+                        window *= 4
+                    if not alpha < s < beta:
+                        s = self.negamax(board, depth, -INF, INF, 0)
+                else:
+                    s = self.negamax(board, depth, -INF, INF, 0)
             except SearchTimeout:
                 while len(board.move_stack) > root_len:    # undo the moves of the aborted line
                     board.pop()
