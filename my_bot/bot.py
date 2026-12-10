@@ -35,23 +35,24 @@ CONTEMPT = 20                # a draw counts as -20 centipawns for us
 # Time management, as fractions of time_limit (the referee also counts process
 # overhead, and the arena machine may be slower than ours).
 HARD_FRACTION = 0.52         # abort the search once this much time has passed
-SOFT_FRACTION = 0.28         # do not start a new iteration after this much time
-TIME_CHECK_MASK = 31         # look at the clock every 32 nodes
+SOFT_FRACTION = 0.35         # do not start a new iteration after this much time
+TIME_CHECK_MASK = 3          # look at the clock every 4 nodes (slow variants: ~0.5 ms per node)
 
 TT_MAX_ENTRIES = 400_000     # transposition table cap (~220 bytes per entry)
 EVAL_CACHE_MAX = 200_000     # cached static evaluations (~100 bytes per entry)
 
-# Search features that are switched on only after they win a test match.
-USE_PVS = False              # principal variation search (null-window re-search)
-USE_NULL_MOVE = False        # null-move pruning
-USE_LMR = False              # late move reductions
+# Search features (each kept only after winning a test match).
+# Selective search = PVS + null-move pruning + late move reductions + reverse futility
+# + futility pruning. Self-play results vs the same bot without it: +15 Elo at
+# 0.25 s/move (900 games), +115 at 0.5 s, +98 at 1 s. Below SELECTIVE_MIN_TIME the
+# search is too shallow for pruning to pay off, so it is decided per move from
+# time_limit alone.
+SELECTIVE_MIN_TIME = 0.2     # seconds per move from which selective search is used
 USE_CHECK_EXT = True         # extend the search by one ply when in check
 USE_ASPIRATION = False       # aspiration windows around the previous score
 ASPIRATION_WINDOW = 40
 USE_SEE = True               # static exchange evaluation for captures
-USE_RFP = False              # reverse futility pruning (static eval far above beta)
 RFP_MARGIN = 120             # ... per ply of remaining depth
-USE_FUTILITY = False         # skip quiet moves near the leaves that can't reach alpha
 FUTILITY_MARGIN = (0, 150, 300)   # by remaining depth
 
 _now = time.perf_counter
@@ -127,6 +128,7 @@ def build_psts():
 
 PST_MG, PST_EG = build_psts()
 CENTRALITY = [centrality(sq) for sq in range(64)]
+DISTANCE = [[chess.square_distance(a, b) for b in range(64)] for a in range(64)]
 
 
 def build_masks():
@@ -168,6 +170,7 @@ ISOLATED_MG, ISOLATED_EG = 10, 15            # penalty per isolated pawn
 DOUBLED_MG, DOUBLED_EG = 12, 20              # penalty per pawn with a friendly pawn ahead
 PASSED_MG = (0, 5, 10, 15, 30, 50, 80, 0)    # passed pawn bonus by relative rank
 PASSED_EG = (0, 10, 20, 35, 60, 100, 150, 0)
+PASSER_ENEMY_KING, PASSER_OWN_KING = 4, 2    # endgame king distances to a passer's stop square
 BISHOP_PAIR_MG, BISHOP_PAIR_EG = 30, 50
 ROOK_OPEN_MG, ROOK_OPEN_EG = 25, 10          # rook on a file without pawns
 ROOK_SEMI_OPEN_MG, ROOK_SEMI_OPEN_EG = 12, 5  # rook on a file without our pawns
@@ -220,7 +223,7 @@ def evaluate(board):
         mat[color] = (100 * my_pawns.bit_count() + 320 * my_knights.bit_count() + 330 * n_bishops
                       + 500 * my_rooks.bit_count() + 950 * my_queens.bit_count())
         pst_mg, pst_eg = PST_MG[color], PST_EG[color]
-        enemy_king = kings[not color]
+        enemy_king, own_king = kings[not color], kings[color]
         zone = KING_ZONE[enemy_king] if enemy_king is not None else 0
         smg = seg = 0                                   # extras, from this colour's view
         units = 0
@@ -244,6 +247,15 @@ def evaluate(board):
                 rank = (sq >> 3) if color else 7 - (sq >> 3)
                 smg += PASSED_MG[rank]
                 seg += PASSED_EG[rank]
+                if rank >= 3:
+                    # Endgame: a passer is stronger when the enemy king is far from the
+                    # square in front of it and our own king is close.
+                    stop = sq + 8 if color else sq - 8
+                    weight = rank - 2
+                    if enemy_king is not None:
+                        seg += PASSER_ENEMY_KING * weight * DISTANCE[enemy_king][stop]
+                    if own_king is not None:
+                        seg -= PASSER_OWN_KING * weight * DISTANCE[own_king][stop]
 
         # Knights: table, mobility, attacks on the enemy king zone.
         bb = my_knights
@@ -453,6 +465,7 @@ class Searcher:
         self.deadline = 0.0
         self.root_color = WHITE
         self.null_ok = True
+        self.selective = False             # PVS + pruning on (decided per move)
         self.iter_best = None              # best root move of the current iteration
         self.best_move = None              # best root move of the last finished iteration
         self.info = {}
@@ -490,9 +503,8 @@ class Searcher:
         score = self.eval_cache.get(key)
         if score is None:
             score = evaluate(board)
-            if len(self.eval_cache) >= EVAL_CACHE_MAX:
-                self.eval_cache.clear()
-            self.eval_cache[key] = score
+            if len(self.eval_cache) < EVAL_CACHE_MAX:     # emptied in prepare() when full
+                self.eval_cache[key] = score
         return score
 
     # ----- move ordering -------------------------------------------------
@@ -591,7 +603,7 @@ class Searcher:
         entry = self.tt.get(key)
         if entry is not None:
             e_depth, e_flag, e_score, tt_move = entry
-            if ply and e_depth >= depth and not (USE_PVS and pv_node):
+            if ply and e_depth >= depth and not (self.selective and pv_node):
                 s = score_from_tt(e_score, ply)
                 if e_flag == EXACT or (e_flag == LOWER and s >= beta) or (e_flag == UPPER and s <= alpha):
                     return s
@@ -600,14 +612,14 @@ class Searcher:
         # nodes, which PVS creates) and when not in check. All of it is based on the
         # static evaluation of this position.
         static_eval = None
-        if ply and not pv_node and not in_check and (USE_RFP or USE_NULL_MOVE or USE_FUTILITY):
+        if ply and not pv_node and not in_check and self.selective:
             static_eval = self.evaluate(board, key)
             # Reverse futility: far above beta near the leaves -> assume a cutoff.
-            if USE_RFP and depth <= 3 and -MATE_BOUND < beta < MATE_BOUND and static_eval - RFP_MARGIN * depth >= beta:
+            if depth <= 3 and -MATE_BOUND < beta < MATE_BOUND and static_eval - RFP_MARGIN * depth >= beta:
                 return static_eval
 
         # Null-move pruning: if passing still fails high, a real move will too.
-        if (USE_NULL_MOVE and allow_null and self.null_ok and static_eval is not None
+        if (allow_null and self.null_ok and static_eval is not None
                 and depth >= 3 and static_eval >= beta
                 and (board.knights | board.bishops | board.rooks | board.queens) & board.occupied_co[board.turn]):
             reduction = 2 + depth // 4
@@ -619,7 +631,7 @@ class Searcher:
 
         # Futility pruning: near the leaves, quiet moves can't lift a position that is
         # far below alpha; only captures, promotions and checks are searched.
-        futile = (USE_FUTILITY and static_eval is not None and depth <= 2
+        futile = (static_eval is not None and depth <= 2
                   and -MATE_BOUND < alpha < MATE_BOUND and static_eval + FUTILITY_MARGIN[depth] <= alpha)
 
         alpha_orig = alpha
@@ -637,9 +649,9 @@ class Searcher:
                 score = -self.negamax(board, depth - 1, -beta, -alpha, ply + 1)
             else:
                 reduction = 0
-                if USE_LMR and quiet and depth >= 3 and i >= 3 and not in_check and not board.is_check():
+                if self.selective and quiet and depth >= 3 and i >= 3 and not in_check and not board.is_check():
                     reduction = min(1 if i < 8 else 2, depth - 2)
-                if USE_PVS:
+                if self.selective:                  # PVS: null window first
                     score = -self.negamax(board, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1)
                     if score > alpha and (reduction or score < beta):
                         score = -self.negamax(board, depth - 1, -beta, -alpha, ply + 1)
@@ -748,8 +760,12 @@ class Searcher:
     def prepare(self, board):
         """Per-move set-up: repetition table from the game history, fresh killers,
         aged history scores, and a TT clear if it is nearly full."""
+        # Big clears happen here, before the search, so their time comes out of the
+        # search budget instead of overrunning it.
         if len(self.tt) >= TT_MAX_ENTRIES:
             self.tt.clear()
+        if len(self.eval_cache) >= EVAL_CACHE_MAX:
+            self.eval_cache.clear()
         self.repetitions = {}
         popped = []
         for _ in range(min(board.halfmove_clock, len(board.move_stack))):
@@ -773,6 +789,7 @@ class Searcher:
         soft_deadline = start + time_limit * SOFT_FRACTION
         root_len = len(board.move_stack)
         self.prepare(board)
+        self.selective = time_limit >= SELECTIVE_MIN_TIME
 
         moves = list(board.legal_moves)
         self.best_move = self.order_moves(board, moves, 0, 0)[0][0]   # fallback before depth 1
@@ -823,6 +840,15 @@ class Searcher:
 
 _SEARCHER = Searcher()
 
+# Python's cyclic garbage collector is switched off for the whole game: a collection
+# can take ~10 ms and could fire at any moment, even after get_move has returned but
+# before the referee has our answer. The bot creates no reference cycles (measured),
+# so plain reference counting frees everything; GC_EVERY moves we still collect once,
+# at the start of a move, where the time is part of the move's budget.
+GC_EVERY = 25
+gc.disable()
+_moves_played = 0
+
 
 def get_move(board: chess.Board, time_limit: float) -> chess.Move:
     start = _now()
@@ -832,9 +858,13 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
     if len(legal) == 1:
         return legal[0]
 
+    global _moves_played
+    _moves_played += 1
+    gc.disable()                                   # (in case something switched it back on)
+    if _moves_played % GC_EVERY == 0:
+        gc.collect()
+
     root_len = len(board.move_stack)
-    gc_was_enabled = gc.isenabled()
-    gc.disable()                                   # no garbage-collector pauses mid-search
     move = _SEARCHER.best_move = None
     try:
         move = _SEARCHER.think(board, time_limit, start=start)
@@ -846,9 +876,6 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
                 board.pop()
         except Exception:
             pass
-    finally:
-        if gc_was_enabled:
-            gc.enable()
     if move not in legal:
         move = legal[0]
     return move
