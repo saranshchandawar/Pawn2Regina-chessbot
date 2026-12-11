@@ -73,10 +73,6 @@ history score (how often a from-to move caused cutoffs), 6) losing captures.
 * *Late move reductions*: quiet moves late in the ordering are searched one or two
   plies shallower; if one surprises us, it is re-searched at full depth.
 * *Reverse futility*: near the leaves, if the static eval is far above beta, cut.
-* *TT-sharpened static eval*: before these pruning decisions, if the TT holds a
-  bound for this position that points the same way (a lower bound above the static
-  eval, or an upper bound below it), we use the bound instead: it comes from an
-  actual search, so it's a better guess. Tested +18 Elo over 600 self-play games.
 * *Futility*: at depth 1-2, if the static eval is far below alpha, quiet non-checking
   moves are skipped.
 * These only apply at null-window nodes (not on the main line) and not in check.
@@ -153,8 +149,14 @@ Scored as white minus black, returned from the side to move's view.
   paired Chess960 positions, both colours; Elo estimate with 95% interval.
 * A change was kept only if it won. v2 vs v1: +164 Elo.
 * Strength anchor (v2): vs Stockfish limited to 1500 Elo we scored 52.5%, vs 1320 83%,
-  vs 2100 about 18%. v3 scored about 22% vs Stockfish 2100 (500 games); v4 (final)
-  25.5% on the same 200 openings where v3 scored 18.8%. Self-play gains are much larger than gains vs Stockfish: an improvement
+  vs 2100 about 18%. Final version (v5) vs Stockfish 2100, compared with v3 on the
+  same openings: 22.0% vs 19.7% at 0.25 s (300 games), 30.7% vs 33.0% at 0.5 s (150),
+  38.4% vs 37.8% at 1 s (250). Overall level with v3 against Stockfish, and ahead in
+  self-play (+17 Elo at 0.25 s, +7 at 1 s).
+* Lesson: self-play can mislead. "TT-sharpened static eval" (use a stored search
+  bound instead of the static eval before pruning) won +18 Elo in self-play but cost
+  ~7 points against Stockfish at 1 s (30.6% vs 38.4% over 250 paired games),
+  probably by pruning lines a stronger opponent finds. We removed it. Self-play gains are much larger than gains vs Stockfish: an improvement
   helps most against an opponent with the same blind spots.
 * `tools/blunders.py`: Stockfish analyses our games vs Stockfish 2100 and lists our
   mistakes (development tool only; nothing from Stockfish goes into the bot).

@@ -4,9 +4,8 @@ Chessbot League 2026 bot.
 Overview (details in README.md):
   * Search : iterative deepening negamax with alpha-beta pruning, aspiration windows,
              principal variation search, null-move pruning, late move reductions,
-             futility pruning (with TT-sharpened static evaluation), check
-             extensions, a transposition table (also used by the quiescence
-             search), quiescence search with static exchange
+             futility pruning, check extensions, a transposition table (also used by
+             the quiescence search), quiescence search with static exchange
              evaluation, and move ordering (TT move, MVV-LVA captures, promotions,
              killer moves, history heuristic).
   * Eval   : tapered (middlegame/endgame) material + piece-square tables built from
@@ -677,13 +676,6 @@ class Searcher:
         static_eval = None
         if ply and not pv_node and not in_check and self.selective:
             static_eval = self.evaluate(board, key)
-            # A TT bound from an earlier search of this position is a better guess
-            # than the static evaluation when it points the same way.
-            if entry is not None:
-                s = score_from_tt(entry[2], ply)
-                if -MATE_BOUND < s < MATE_BOUND and (
-                        (entry[1] == LOWER and s > static_eval) or (entry[1] == UPPER and s < static_eval)):
-                    static_eval = s
             # Reverse futility: far above beta near the leaves -> assume a cutoff.
             if depth <= 3 and -MATE_BOUND < beta < MATE_BOUND and static_eval - RFP_MARGIN * depth >= beta:
                 return static_eval

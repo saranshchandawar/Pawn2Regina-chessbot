@@ -10,8 +10,7 @@
 (widened and re-searched if the score falls outside it). Principal
 variation search (null-window searches after the first move) with null-move pruning,
 late move reductions, reverse futility and futility pruning lets us skip lines that
-cannot matter (the static evaluation used for pruning is sharpened by a stored search
-bound for the same position when there is one); check extensions keep forcing lines alive. A transposition table (a
+cannot matter; check extensions keep forcing lines alive. A transposition table (a
 size-capped dict keyed by the position's hash) stores scores, bounds and best moves and
 persists between moves; its move is tried before the others are even generated. At the
 leaves a quiescence search plays out captures and queen promotions (stand-pat, delta
@@ -50,7 +49,8 @@ Chess960 games, both colours) against the previous version, using the kit's refe
 To find our weaknesses we also played the kit's Stockfish practice opponents and had
 Stockfish point out our mistakes in those games (development only; no engine, book
 or data is part of the bot). That is how the development and threat terms came about. Changes were then checked
-against Stockfish's 2100 practice level on the same openings, and at all three time limits.
+against Stockfish's 2100 practice level on the same openings, and at all three time
+limits; one change that won in self-play but lost against Stockfish at 1 s was removed.
 
 ## AI tools used
 Claude (Anthropic) helped write and test the code (search, evaluation, test scripts).
