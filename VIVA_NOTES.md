@@ -1,6 +1,6 @@
 # Viva notes: how our bot works
 
-For both team members. Everything here is in `my_bot/bot.py` (one file, ~43 KB).
+For both team members. Everything here is in `my_bot/bot.py` (one file, ~45 KB).
 Sections of the file: 1 Settings, 2 Evaluation tables, 3 Evaluation (+ SEE),
 4 Search, 5 Entry point.
 
@@ -73,6 +73,10 @@ history score (how often a from-to move caused cutoffs), 6) losing captures.
 * *Late move reductions*: quiet moves late in the ordering are searched one or two
   plies shallower; if one surprises us, it is re-searched at full depth.
 * *Reverse futility*: near the leaves, if the static eval is far above beta, cut.
+* *TT-sharpened static eval*: before these pruning decisions, if the TT holds a
+  bound for this position that points the same way (a lower bound above the static
+  eval, or an upper bound below it), we use the bound instead: it comes from an
+  actual search, so it's a better guess. Tested +18 Elo over 600 self-play games.
 * *Futility*: at depth 1-2, if the static eval is far below alpha, quiet non-checking
   moves are skipped.
 * These only apply at null-window nodes (not on the main line) and not in check.
@@ -93,8 +97,14 @@ Scored as white minus black, returned from the side to move's view.
   tied to standard starting squares.
 * **Pawns**: isolated and doubled penalties; passed pawns by rank, plus in endgames
   the enemy king's distance from the pawn's path and our own king's support.
-* **Pieces**: mobility (attacked squares not occupied by our own pieces), bishop
-  pair, rooks on open/half-open files.
+* **Pieces**: mobility, bishop pair, rooks on open/half-open files. Mobility counts
+  attacked squares that are not our own pieces *and not guarded by an enemy pawn*
+  ("safe mobility": a knight that can only go where a pawn takes it isn't mobile).
+  Tested +36 Elo.
+* **Outposts**: +30 mg / +15 eg for a knight or bishop in the enemy half on a square
+  guarded by our pawn that no enemy pawn can attack (it can't be chased away).
+  Tested +48 Elo. Both use the pawn-attack bitboards computed once at the start of
+  `evaluate`.
 * **King safety**: pawn shield, open files near the king, and attackers hitting the
   king zone, turned into a penalty that grows faster than linearly.
 * **Development** (middlegame): -20 per knight/bishop still on its back rank, and
@@ -143,14 +153,17 @@ Scored as white minus black, returned from the side to move's view.
   paired Chess960 positions, both colours; Elo estimate with 95% interval.
 * A change was kept only if it won. v2 vs v1: +164 Elo.
 * Strength anchor (v2): vs Stockfish limited to 1500 Elo we scored 52.5%, vs 1320 83%,
-  vs 2100 about 18%. The final version scores about 22-23% vs Stockfish 2100 (400+
-  games). Self-play gains are much larger than gains vs Stockfish: an improvement
+  vs 2100 about 18%. v3 scored about 22% vs Stockfish 2100 (500 games); v4 (final)
+  25.5% on the same 200 openings where v3 scored 18.8%. Self-play gains are much larger than gains vs Stockfish: an improvement
   helps most against an opponent with the same blind spots.
 * `tools/blunders.py`: Stockfish analyses our games vs Stockfish 2100 and lists our
   mistakes (development tool only; nothing from Stockfish goes into the bot).
 * Ideas that were tested and rejected: Texel-tuned weights (trained on 155k positions
   of our own games: no gain), late move pruning, internal iterative reduction,
-  log-based LMR, countermove heuristic, history penalties, null move from depth 2.
+  log-based LMR, countermove heuristic, history penalties, null move from depth 2,
+  staged move generation, quiet checks in quiescence, "improving" heuristic, safe
+  checks in king danger, supported pawns, bad bishops, and retuned pruning margins
+  and reduction thresholds (the current ones were already best).
 * `tools/tactics.py`: tactics, edge cases, crash injection, every rule variant.
 * `tools/bench.py`: nodes/s (~40-50k) and depth reached (typically 4-6 at 0.25 s,
   5-8 at 1 s). Note: on our laptop (Windows, hybrid Intel CPU, Balanced power plan)

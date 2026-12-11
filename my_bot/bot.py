@@ -4,13 +4,15 @@ Chessbot League 2026 bot.
 Overview (details in README.md):
   * Search : iterative deepening negamax with alpha-beta pruning, aspiration windows,
              principal variation search, null-move pruning, late move reductions,
-             futility pruning, check extensions, a transposition table (also used by
-             the quiescence search), quiescence search with static exchange
+             futility pruning (with TT-sharpened static evaluation), check
+             extensions, a transposition table (also used by the quiescence
+             search), quiescence search with static exchange
              evaluation, and move ordering (TT move, MVV-LVA captures, promotions,
              killer moves, history heuristic).
   * Eval   : tapered (middlegame/endgame) material + piece-square tables built from
-             small formulas, pawn structure, mobility, king safety, development,
-             threats (pieces attacked by pawns or hanging), endgame king play.
+             small formulas, pawn structure, safe mobility, outposts, king safety,
+             development, threats (pieces attacked by pawns or hanging), endgame
+             king play.
   * Rules  : every rule question (legal moves, check, mate, stalemate, variant wins,
              insufficient material, 50-move rule) is answered by python-chess, so a
              rule change in core/variants.py flows into the search automatically.
@@ -193,6 +195,10 @@ EARLY_QUEEN_MG = 20                  # ... extra, per such piece, when our queen
 THREAT_PAWN_MG, THREAT_PAWN_EG = 40, 30   # per enemy piece attacked by one of our pawns
 HANGING_MG, HANGING_EG = 20, 15           # per undefended enemy piece we attack
 NOT_FILE_A, NOT_FILE_H = ~chess.BB_FILE_A & chess.BB_ALL, ~chess.BB_FILE_H & chess.BB_ALL
+OUTPOST_MG, OUTPOST_EG = 30, 15      # knight/bishop in the enemy half, protected by our pawn,
+                                     # and no enemy pawn can attack it there
+ENEMY_HALF = (chess.BB_RANK_3 | chess.BB_RANK_4 | chess.BB_RANK_5,     # for Black
+              chess.BB_RANK_4 | chess.BB_RANK_5 | chess.BB_RANK_6)     # for White
 MOPUP_EDGE = 10                      # endgame: push the losing king to the edge
 MOPUP_CLOSE = 6                      # endgame: bring our king closer
 
@@ -219,7 +225,11 @@ def evaluate(board):
     mat = [0, 0]                                        # simple material per colour
     attack_units = [0, 0]                               # pressure each colour puts on the enemy king
     cover = [0, 0]                                      # all squares each colour attacks
-    pawn_cover = [0, 0]                                 # squares each colour's pawns attack
+    # Squares attacked by each colour's pawns (shifted diagonally, without wrapping
+    # round the board edge).
+    wp, bp = pawns & board.occupied_co[WHITE], pawns & board.occupied_co[BLACK]
+    pawn_cover = [(((bp >> 7) & NOT_FILE_A) | ((bp >> 9) & NOT_FILE_H)) & chess.BB_ALL,
+                  (((wp << 7) & NOT_FILE_H) | ((wp << 9) & NOT_FILE_A)) & chess.BB_ALL]
 
     for color in (WHITE, BLACK):
         own = board.occupied_co[color]
@@ -237,6 +247,10 @@ def evaluate(board):
         smg = seg = 0                                   # extras, from this colour's view
         units = 0
         cov = 0                                         # squares this colour's pieces attack
+        # Mobility counts only squares no enemy pawn guards ("safe mobility").
+        mob_area = not_own & ~pawn_cover[not color]
+        # Outpost squares: guarded by our pawn, out of reach of enemy pawns.
+        outposts = pawn_cover[color] & ~pawn_cover[not color] & ENEMY_HALF[color]
 
         # Pawns: material + table, isolated, doubled, passed.
         tmg, teg = pst_mg[PAWN], pst_eg[PAWN]
@@ -278,11 +292,14 @@ def evaluate(board):
                 eg += teg[sq]
                 att = KNIGHT_ATT[sq]
                 cov |= att
-                mob = (att & not_own).bit_count() - KNIGHT_MOB_BASE
+                mob = (att & mob_area).bit_count() - KNIGHT_MOB_BASE
                 smg += KNIGHT_MOB_MG * mob
                 seg += KNIGHT_MOB_EG * mob
                 if att & zone:
                     units += KNIGHT_ATTACK
+                if outposts >> sq & 1:
+                    smg += OUTPOST_MG
+                    seg += OUTPOST_EG
 
         # Bishops.
         bb = my_bishops
@@ -295,11 +312,14 @@ def evaluate(board):
                 eg += teg[sq]
                 att = DIAG_ATT[sq][DIAG_MSK[sq] & occupied]
                 cov |= att
-                mob = (att & not_own).bit_count() - BISHOP_MOB_BASE
+                mob = (att & mob_area).bit_count() - BISHOP_MOB_BASE
                 smg += BISHOP_MOB_MG * mob
                 seg += BISHOP_MOB_EG * mob
                 if att & zone:
                     units += BISHOP_ATTACK
+                if outposts >> sq & 1:
+                    smg += OUTPOST_MG
+                    seg += OUTPOST_EG
             if n_bishops >= 2:
                 smg += BISHOP_PAIR_MG
                 seg += BISHOP_PAIR_EG
@@ -315,7 +335,7 @@ def evaluate(board):
                 eg += teg[sq]
                 att = RANK_ATT[sq][RANK_MSK[sq] & occupied] | FILE_ATT[sq][FILE_MSK[sq] & occupied]
                 cov |= att
-                mob = (att & not_own).bit_count() - ROOK_MOB_BASE
+                mob = (att & mob_area).bit_count() - ROOK_MOB_BASE
                 smg += ROOK_MOB_MG * mob
                 seg += ROOK_MOB_EG * mob
                 if att & zone:
@@ -340,7 +360,7 @@ def evaluate(board):
                 att = (DIAG_ATT[sq][DIAG_MSK[sq] & occupied] | RANK_ATT[sq][RANK_MSK[sq] & occupied]
                        | FILE_ATT[sq][FILE_MSK[sq] & occupied])
                 cov |= att
-                mob = (att & not_own).bit_count() - QUEEN_MOB_BASE
+                mob = (att & mob_area).bit_count() - QUEEN_MOB_BASE
                 smg += QUEEN_MOB_MG * mob
                 seg += QUEEN_MOB_EG * mob
                 if att & zone:
@@ -368,15 +388,9 @@ def evaluate(board):
                     smg -= KING_OPEN_FILE
 
         attack_units[color] = units
-        # Squares attacked by our pawns (shifted diagonally, without wrapping round the
-        # board edge) and by everything we have, for the threat terms below.
-        if color:
-            pc = ((my_pawns << 7) & NOT_FILE_H) | ((my_pawns << 9) & NOT_FILE_A)
-        else:
-            pc = ((my_pawns >> 7) & NOT_FILE_A) | ((my_pawns >> 9) & NOT_FILE_H)
-        pc &= chess.BB_ALL
-        pawn_cover[color] = pc
-        cover[color] = cov | pc | (chess.BB_KING_ATTACKS[own_king] if own_king is not None else 0)
+        # Everything we attack, for the threat terms below.
+        cover[color] = (cov | pawn_cover[color]
+                        | (chess.BB_KING_ATTACKS[own_king] if own_king is not None else 0))
         if color:
             mg += smg
             eg += seg
@@ -663,6 +677,13 @@ class Searcher:
         static_eval = None
         if ply and not pv_node and not in_check and self.selective:
             static_eval = self.evaluate(board, key)
+            # A TT bound from an earlier search of this position is a better guess
+            # than the static evaluation when it points the same way.
+            if entry is not None:
+                s = score_from_tt(entry[2], ply)
+                if -MATE_BOUND < s < MATE_BOUND and (
+                        (entry[1] == LOWER and s > static_eval) or (entry[1] == UPPER and s < static_eval)):
+                    static_eval = s
             # Reverse futility: far above beta near the leaves -> assume a cutoff.
             if depth <= 3 and -MATE_BOUND < beta < MATE_BOUND and static_eval - RFP_MARGIN * depth >= beta:
                 return static_eval
