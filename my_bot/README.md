@@ -1,6 +1,6 @@
-# Team name: <your team name>
+# Team name: Pawn2Regina
 
-**Members:** <name (roll number)>, <name (roll number)>
+**Members:** Saransh Chandawar (25BCE2429), Manan Shah (25BCE2037)
 
 ## Our approach
 
