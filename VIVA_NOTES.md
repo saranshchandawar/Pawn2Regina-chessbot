@@ -131,10 +131,16 @@ Scored as white minus black, returned from the side to move's view.
 
 ## 5. Time and safety
 
-* Deadline = 52% of `time_limit` (hard stop, checked every 4 nodes by raising
-  `SearchTimeout`); no new depth after 45% (raised from 35%: +38 Elo, and the slowest
-  move is unchanged because the hard stop is the same). Measured: the slowest move is ~53% of the
-  limit normally, ≤63% with the CPU heavily overloaded; the arena allows 100% + 50 ms.
+* Deadline = 70% of `time_limit` (hard stop, checked every 4 nodes by raising
+  `SearchTimeout`); no new depth after 65%. (v5 used 52% / 45%; the more time we use,
+  the stronger we are, so we raised them and tested the risk on a single pinned core.)
+* Overload guard: after each move we record how far past the deadline it finished
+  (worst of the last 8 moves). If a move ran more than 10 ms late, both limits shrink by
+  twice that lateness, never below 40%. On a normal machine it never triggers.
+  Measured: slowest move 197 ms of the 300 ms allowance in 48,000 ladder moves, 181 ms
+  on one pinned core; the arena allows 100% + 50 ms.
+* Quiescence only generates quiet queen promotions when a pawn is on its 7th rank
+  (same moves, ~3.7% faster).
 * Garbage collector off during the game (a collection can take ~10 ms at a random
   moment); the bot creates no reference cycles, and we collect every 25 moves at the
   start of a move, inside its budget.

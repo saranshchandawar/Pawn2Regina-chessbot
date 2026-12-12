@@ -38,8 +38,10 @@ by repetition, the 50-move rule, insufficient material and the 200-ply limit are
 recognised in the search, with a small contempt so we avoid draws when ahead.
 
 **Time.** Everything scales from `time_limit`. The clock is checked every 4 nodes; the
-search aborts at ~52% of `time_limit` and starts no new depth after ~45%, leaving a wide
-margin for process overhead and a slower arena machine. Python's garbage collector is
+search aborts at 70% of `time_limit` and starts no new depth after 65%, leaving a
+margin for process overhead and a slower arena machine. An overload guard remembers how
+late recent moves finished and shrinks both limits (down to 40%) if the machine is
+running slow. Python's garbage collector is
 off during the game (the bot creates no reference cycles) and runs only at the start
 of a move, inside its time budget. `get_move` always returns a legal move: a safety net
 falls back to the best move found so far, or the first legal move.

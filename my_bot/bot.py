@@ -39,8 +39,15 @@ CONTEMPT = 20                # a draw counts as -20 centipawns for us
 
 # Time management, as fractions of time_limit (the referee also counts process
 # overhead, and the arena machine may be slower than ours).
-HARD_FRACTION = 0.52         # abort the search once this much time has passed
-SOFT_FRACTION = 0.45         # do not start a new iteration after this much time
+HARD_FRACTION = 0.70         # abort the search once this much time has passed
+SOFT_FRACTION = 0.65         # do not start a new iteration after this much time
+# Overload guard: after each move we measure how late we finished compared with the
+# planned hard stop. Lateness beyond LATE_SLACK (e.g. an overloaded machine descheduling
+# us) shrinks the budget of the following moves by LATE_FACTOR times that lateness.
+LATE_SLACK = 0.010
+LATE_FACTOR = 2.0
+LATE_MEMORY = 8              # remember the worst lateness of the last 8 moves
+MIN_HARD_FRACTION = 0.40     # the guard never cuts the hard stop below this
 TIME_CHECK_MASK = 3          # look at the clock every 4 nodes (slow variants: ~0.5 ms per node)
 
 TT_MAX_ENTRIES = 400_000     # transposition table cap (~220 bytes per entry)
@@ -783,9 +790,11 @@ class Searcher:
                 alpha = stand_pat
             best = stand_pat
             moves = list(board.generate_legal_captures())
-            own_pawns = board.pawns & board.occupied_co[board.turn]
-            moves += [m for m in board.generate_legal_moves(own_pawns, chess.BB_BACKRANKS & ~board.occupied)
-                      if m.promotion == QUEEN]
+            # Quiet queen promotions, only when a pawn stands on its 7th rank.
+            own_pawns = board.pawns & board.occupied_co[board.turn] & (chess.BB_RANK_7 if board.turn else chess.BB_RANK_2)
+            if own_pawns:
+                moves += [m for m in board.generate_legal_moves(own_pawns, chess.BB_BACKRANKS & ~board.occupied)
+                          if m.promotion == QUEEN]
 
         piece_type_at, is_capture = board.piece_type_at, board.is_capture
         scored = []
@@ -847,13 +856,13 @@ class Searcher:
         self.null_ok = type(board) is chess.Board        # null moves only under standard rules
         self.nodes = 0
 
-    def think(self, board, time_limit, max_depth=MAX_DEPTH, start=None):
+    def think(self, board, time_limit, max_depth=MAX_DEPTH, start=None, hard=HARD_FRACTION, soft=SOFT_FRACTION):
         """Iterative deepening: search depth 1, 2, 3, ... and keep the best move of the
         last finished depth. A deeper search that runs out of time is thrown away,
         except for a root move it had already proven better."""
         start = _now() if start is None else start
-        self.deadline = start + time_limit * HARD_FRACTION
-        soft_deadline = start + time_limit * SOFT_FRACTION
+        self.deadline = start + time_limit * hard
+        soft_deadline = start + time_limit * soft
         root_len = len(board.move_stack)
         self.prepare(board)
         self.selective = time_limit >= SELECTIVE_MIN_TIME
@@ -914,6 +923,7 @@ _SEARCHER = Searcher()
 GC_EVERY = 25
 gc.disable()
 _moves_played = 0
+_lateness = []                                     # recent (finish - planned hard stop), seconds
 
 
 def get_move(board: chess.Board, time_limit: float) -> chess.Move:
@@ -932,8 +942,12 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
 
     root_len = len(board.move_stack)
     move = _SEARCHER.best_move = None
+    # Overload guard: shrink the budget by recent lateness beyond the normal slack.
+    cut = LATE_FACTOR * max(0.0, max(_lateness, default=0.0) - LATE_SLACK) / time_limit
+    hard = max(MIN_HARD_FRACTION, HARD_FRACTION - cut)
+    soft = max(MIN_HARD_FRACTION - 0.07, SOFT_FRACTION - cut)
     try:
-        move = _SEARCHER.think(board, time_limit, start=start)
+        move = _SEARCHER.think(board, time_limit, start=start, hard=hard, soft=soft)
     except Exception as exc:                       # safety net: never crash, never lose on time
         _SEARCHER.info = {"error": repr(exc)}
         move = _SEARCHER.best_move
@@ -944,4 +958,7 @@ def get_move(board: chess.Board, time_limit: float) -> chess.Move:
             pass
     if move not in legal:
         move = legal[0]
+    _lateness.append(_now() - (start + time_limit * hard))
+    if len(_lateness) > LATE_MEMORY:
+        del _lateness[0]
     return move
